@@ -6,17 +6,30 @@
  *   nema-wallpaper              open the GUI
  *   nema-wallpaper --restore    re-apply saved wallpaper (use at login). Stays
  *                               resident ONLY if auto-change is enabled.
- *   nema-wallpaper --next       switch to the next image in the folder, exit
- *   nema-wallpaper --apply FILE set FILE on all screens, exit
+ *   nema-wallpaper --next       switch to the next valid image in the folder
+ *   nema-wallpaper --apply FILE [--monitor NAME|N] [--mode MODE]
+ *   nema-wallpaper --list-monitors
+ *
+ * Build with -DNEMA_CORE_ONLY to get the command-line part without GTK
+ * (used by tests/e2e.py).
  *
  * No network access, no ads, no resident process unless auto-change is on.
  */
 #define _GNU_SOURCE
+#ifdef NEMA_CORE_ONLY
+#include <glib.h>
+#include <glib-object.h>
+#include <gio/gio.h>
+#include <cairo/cairo.h>
+#else
 #include <gtk/gtk.h>
+#endif
 #include <gdk-pixbuf/gdk-pixbuf.h>
 #include <X11/Xlib.h>
 #include <X11/Xatom.h>
+#include <X11/extensions/Xrandr.h>
 #include <cairo/cairo-xlib.h>
+#include "monmatch.h"
 #include <signal.h>
 #include <unistd.h>
 #include <locale.h>
@@ -28,7 +41,8 @@
 
 #define APP_ID        "org.nema.Wallpaper"
 #define APP_NAME      "nema-wallpaper"
-#define MAX_MON       8
+#define MAX_MON       8      /* saved per-monitor slots */
+#define MAX_ENUM_MON  16     /* monitors enumerated at once */
 #define MAX_RECENT    24
 #define THUMB_W       200
 #define THUMB_H       120
@@ -377,69 +391,110 @@ static gboolean validate_image(const char *path, GError **err)
     return ok;
 }
 
-/* Move to the next valid image of the folder (slideshow / --next). */
-static gboolean advance_wallpaper(void)
-{
-    GPtrArray *l = collect_folder_images();
-    guint start = 0;
-    for (guint i = 0; i < l->len; i++)
-        if (!g_strcmp0(l->pdata[i], C.path[0])) { start = i + 1; break; }
-
-    gchar *chosen = NULL;
-    for (guint k = 0; k < l->len && !chosen; k++) {
-        const gchar *cand = l->pdata[(start + k) % l->len];
-        if (g_strcmp0(cand, C.path[0]) && validate_image(cand, NULL)) chosen = g_strdup(cand);
-    }
-    g_ptr_array_unref(l);
-    if (!chosen) return FALSE;
-    g_free(C.path[0]);
-    C.path[0] = chosen;
-    config_save();
-    return TRUE;
-}
-
 /* ------------------------------------------------------------------ */
 /* Monitors + drawing                                                 */
 /* ------------------------------------------------------------------ */
-static int n_monitors(void)
+static guint64 fnv1a(const unsigned char *d, unsigned long n)
 {
-    GdkDisplay *d = gdk_display_get_default();
-    return d ? MAX(1, gdk_display_get_n_monitors(d)) : 1;
+    guint64 h = 1469598103934665603ULL;
+    for (unsigned long i = 0; i < n; i++) { h ^= d[i]; h *= 1099511628211ULL; }
+    return h ? h : 1;
 }
 
-static void monitor_geom(int i, GdkRectangle *r)
+static int xerr_ignore(Display *d, XErrorEvent *e) { (void)d; (void)e; return 0; }
+
+static guint64 output_edid(Display *dpy, RROutput out)
 {
-    GdkDisplay *d = gdk_display_get_default();
-    GdkMonitor *m = gdk_display_get_monitor(d, i);
-    gdk_monitor_get_geometry(m, r);
-    int s = gdk_monitor_get_scale_factor(m);
-    r->x *= s; r->y *= s; r->width *= s; r->height *= s;
+    Atom a = XInternAtom(dpy, "EDID", True);
+    if (a == None) return 0;
+    Atom type; int fmt; unsigned long n = 0, after; unsigned char *prop = NULL;
+    guint64 h = 0;
+    if (XRRGetOutputProperty(dpy, out, a, 0, 256, False, False, AnyPropertyType,
+                             &type, &fmt, &n, &after, &prop) == Success && prop && n > 0)
+        h = fnv1a(prop, n);
+    if (prop) XFree(prop);
+    return h;
 }
 
-/* Stable monitor identity (RandR output name such as "HDMI-1"), independent of
- * the order in which the monitors are enumerated. */
-static gchar *monitor_name(int m)
+/*
+ * Connected + active monitors as RandR reports them (RandR 1.5 "monitors":
+ * mirrored outputs are merged into one, virtual monitors are included).
+ * Coordinates are physical pixels, so HiDPI needs no extra scaling.
+ * Falls back to one monitor covering the whole screen.
+ */
+static int enum_monitors(Display *dpy, NemaMon *out, int max)
 {
-    GdkDisplay *d = gdk_display_get_default();
-    GdkMonitor *mon = d ? gdk_display_get_monitor(d, m) : NULL;
-    const char *mdl = mon ? gdk_monitor_get_model(mon) : NULL;
-    return (mdl && *mdl) ? g_strdup(mdl) : g_strdup_printf("monitor-%d", m);
+    int n = 0, ev, er;
+    Window root = DefaultRootWindow(dpy);
+    int (*old)(Display *, XErrorEvent *) = XSetErrorHandler(xerr_ignore);
+
+    if (XRRQueryExtension(dpy, &ev, &er)) {
+        int nm = 0;
+        XRRMonitorInfo *mi = XRRGetMonitors(dpy, root, True, &nm);
+        for (int i = 0; mi && i < nm && n < max; i++) {
+            if (mi[i].width <= 0 || mi[i].height <= 0) continue;
+            NemaMon *m = &out[n++];
+            memset(m, 0, sizeof *m);
+            char *an = XGetAtomName(dpy, mi[i].name);
+            snprintf(m->name, sizeof m->name, "%s", an ? an : "monitor");
+            if (an) XFree(an);
+            m->x = mi[i].x; m->y = mi[i].y; m->w = mi[i].width; m->h = mi[i].height;
+            m->primary = mi[i].primary ? 1 : 0;
+            if (mi[i].noutput > 0) m->edid = output_edid(dpy, mi[i].outputs[0]);
+        }
+        if (mi) XRRFreeMonitors(mi);
+    }
+    XSync(dpy, False);
+    XSetErrorHandler(old);
+
+    if (n == 0) {
+        NemaMon *m = &out[n++];
+        memset(m, 0, sizeof *m);
+        snprintf(m->name, sizeof m->name, "screen");
+        m->w = DisplayWidth(dpy, DefaultScreen(dpy));
+        m->h = DisplayHeight(dpy, DefaultScreen(dpy));
+        m->primary = 1;
+    }
+    nm_sort(out, n);
+    return n;
 }
 
-static int slot_find(const char *name)
+static void slot_ids(const char **ids)
 {
-    for (int i = 1; i <= MAX_MON; i++)
-        if (C.path[i] && !g_strcmp0(C.mname[i], name)) return i;
-    return 0;
+    ids[0] = NULL;
+    for (int i = 1; i <= MAX_MON; i++) ids[i] = C.path[i] ? C.mname[i] : NULL;
 }
 
-static int slot_for(const char *name)
+static int slot_find_mon(const NemaMon *m, const NemaMon *all, int n)
 {
-    int s = slot_find(name);
-    if (s) return s;
-    for (int i = 1; i <= MAX_MON; i++)
-        if (!C.path[i]) { g_free(C.mname[i]); C.mname[i] = g_strdup(name); return i; }
-    return 0;
+    const char *ids[MAX_MON + 1];
+    slot_ids(ids);
+    return nm_find_slot(ids, MAX_MON, m, all, n);
+}
+
+/* Slot for this monitor, creating one if needed (evicting a slot whose
+ * monitor is no longer connected when all slots are taken). 0 = no room. */
+static int slot_for_mon(const NemaMon *m, const NemaMon *all, int n)
+{
+    int s = slot_find_mon(m, all, n);
+    if (!s)
+        for (int i = 1; i <= MAX_MON && !s; i++)
+            if (!C.path[i]) s = i;
+    if (!s) {
+        for (int i = 1; i <= MAX_MON && !s; i++) {
+            gboolean used = FALSE;
+            for (int k = 0; k < n; k++)
+                if (slot_find_mon(&all[k], all, n) == i) used = TRUE;
+            if (!used) { g_clear_pointer(&C.path[i], g_free); s = i; }
+        }
+    }
+    if (s) {
+        char id[96];
+        nm_make_id(m, id, sizeof id);
+        g_free(C.mname[s]);
+        C.mname[s] = g_strdup(id);      /* refresh: the display may have changed port */
+    }
+    return s;
 }
 
 /*
@@ -507,12 +562,29 @@ static Pixmap read_pixmap_prop(Display *d, Window r, Atom a)
     return p;
 }
 
-static gboolean render_root(GError **err)
+static GdkPixbuf *load_cached(GdkPixbuf **cache, gchar **cpath, const gchar *p, GError **e)
 {
-    if (!gdk_display_get_default()) {
-        g_set_error(err, G_FILE_ERROR, G_FILE_ERROR_FAILED, "No display");
-        return FALSE;
-    }
+    if (*cache && !g_strcmp0(p, *cpath)) return *cache;
+    g_clear_object(cache);
+    g_free(*cpath);
+    *cpath = g_strdup(p);
+    *cache = gdk_pixbuf_new_from_file(p, e);
+    return *cache;
+}
+
+/*
+ * Paint every monitor and publish the result as the root background.
+ * All-or-nothing: if an image cannot be drawn, the current wallpaper is left
+ * untouched and FALSE is returned.
+ *
+ * strict = FALSE (restore / slideshow): a broken per-monitor image falls back
+ *          to the default wallpaper for that monitor instead of failing
+ *          (*degraded is set so the caller can report it).
+ * strict = TRUE  (user just asked for this image): any failure is an error.
+ */
+static gboolean render_root(GError **err, gboolean strict, gboolean *degraded)
+{
+    if (degraded) *degraded = FALSE;
     gboolean any = FALSE;
     for (int i = 0; i <= MAX_MON; i++) if (C.path[i]) any = TRUE;
     if (!any) return TRUE;
@@ -527,6 +599,9 @@ static gboolean render_root(GError **err)
     int W = DisplayWidth(dpy, scr), H = DisplayHeight(dpy, scr);
     int depth = DefaultDepth(dpy, scr);
 
+    NemaMon mons[MAX_ENUM_MON];
+    int n = enum_monitors(dpy, mons, MAX_ENUM_MON);
+
     Pixmap pm = XCreatePixmap(dpy, root, W, H, depth);
     cairo_surface_t *sf = cairo_xlib_surface_create(dpy, pm, DefaultVisual(dpy, scr), W, H);
     cairo_t *cr = cairo_create(sf);
@@ -536,38 +611,35 @@ static gboolean render_root(GError **err)
     GdkPixbuf *cache = NULL;
     gchar *cache_path = NULL;
     gboolean ok = TRUE;
-    int n = n_monitors();
-    for (int m = 0; m < n; m++) {
-        gchar *mn = monitor_name(m);
-        int s = slot_find(mn);
-        g_free(mn);
-        gboolean own = (s > 0);
-        const gchar *p = own ? C.path[s] : C.path[0];
-        Mode md = own ? C.mode[s] : C.mode[0];
+    for (int m = 0; m < n && ok; m++) {
+        int s = slot_find_mon(&mons[m], mons, n);
+        const gchar *p = s ? C.path[s] : C.path[0];
+        Mode md = s ? C.mode[s] : C.mode[0];
         if (!p) continue;
 
-        if (g_strcmp0(p, cache_path)) {
-            g_clear_object(&cache);
-            g_free(cache_path);
-            cache_path = g_strdup(p);
-            GError *e = NULL;
-            cache = gdk_pixbuf_new_from_file(p, &e);
-            if (!cache) {
-                if (err && !*err) g_propagate_error(err, e); else g_clear_error(&e);
-                ok = FALSE;
-            }
+        GError *e = NULL;
+        GdkPixbuf *pb = load_cached(&cache, &cache_path, p, &e);
+        if (!pb && s && !strict && C.path[0]) {
+            fprintf(stderr, APP_NAME ": %s: %s (using the default wallpaper)\n",
+                    mons[m].name, e ? e->message : "cannot load image");
+            if (degraded) *degraded = TRUE;
+            g_clear_error(&e);
+            p = C.path[0];
+            md = C.mode[0];
+            pb = load_cached(&cache, &cache_path, p, &e);
         }
-        if (!cache) continue;
-
-        GdkRectangle r;
-        monitor_geom(m, &r);
-        draw_wp(cr, cache, gdk_pixbuf_get_width(cache), gdk_pixbuf_get_height(cache),
-                r.x, r.y, r.width, r.height, md, 1.0);
+        if (!pb) {
+            if (err && !*err) g_propagate_error(err, e); else g_clear_error(&e);
+            ok = FALSE;
+            break;
+        }
+        draw_wp(cr, pb, gdk_pixbuf_get_width(pb), gdk_pixbuf_get_height(pb),
+                mons[m].x, mons[m].y, mons[m].w, mons[m].h, md, 1.0);
     }
     g_clear_object(&cache);
     g_free(cache_path);
 
-    if (!ok) {   /* all-or-nothing: leave the current wallpaper untouched */
+    if (!ok) {   /* leave the current wallpaper untouched */
         cairo_destroy(cr);
         cairo_surface_destroy(sf);
         XFreePixmap(dpy, pm);
@@ -597,7 +669,7 @@ static gboolean render_root(GError **err)
     XSetCloseDownMode(dpy, RetainPermanent);
     XSync(dpy, False);
     XCloseDisplay(dpy);
-    return ok;
+    return TRUE;
 }
 
 /* ------------------------------------------------------------------ */
@@ -644,19 +716,83 @@ static void spawn_daemon(void)
 }
 
 static GMainLoop *daemon_loop;
+static GHashTable *bad_images;      /* images that failed to draw in this process */
 
-static gboolean init_gdk(void)
+static gboolean check_display(void)
 {
-    if (!gdk_init_check(NULL, NULL)) {
+    Display *d = XOpenDisplay(NULL);
+    if (!d) {
         fprintf(stderr, APP_NAME ": cannot open display (is X running / DISPLAY set?)\n");
         return FALSE;
     }
+    XCloseDisplay(d);
     return TRUE;
 }
 
 static void usage(FILE *o)
 {
-    fprintf(o, "Usage: " APP_NAME " [--restore | --next | --apply FILE | --list-monitors | --help]\n");
+    fprintf(o,
+        "Usage: " APP_NAME "                      open the window\n"
+        "       " APP_NAME " --restore            re-apply the saved wallpaper\n"
+        "       " APP_NAME " --next               switch to the next image of the folder\n"
+        "       " APP_NAME " --apply FILE [--monitor NAME|N] [--mode fill|fit|stretch|center|tile]\n"
+        "       " APP_NAME " --list-monitors\n");
+}
+
+typedef enum { ADV_OK, ADV_FAILED, ADV_UNSAVED } AdvResult;
+
+/*
+ * Slideshow step: find the next image that can really be drawn, draw it and
+ * only THEN save it as the current wallpaper. Images that fail are skipped
+ * (and not retried in this process); a failure leaves wallpaper and settings
+ * exactly as they were.
+ */
+static AdvResult advance_and_apply(GError **err)
+{
+    GPtrArray *l = collect_folder_images();
+    guint start = 0;
+    for (guint i = 0; i < l->len; i++)
+        if (!g_strcmp0(l->pdata[i], C.path[0])) { start = i + 1; break; }
+    if (!bad_images) bad_images = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+
+    AdvResult res = ADV_FAILED;
+    GError *last = NULL;
+    for (guint k = 0; k < l->len; k++) {
+        const gchar *cand = l->pdata[(start + k) % l->len];
+        if (!g_strcmp0(cand, C.path[0]) || g_hash_table_contains(bad_images, cand)) continue;
+
+        GError *e = NULL;
+        if (!validate_image(cand, &e)) {
+            g_hash_table_add(bad_images, g_strdup(cand));
+            g_clear_error(&last);
+            last = e;
+            continue;
+        }
+        Snap sn;
+        snap_take(&sn);
+        g_free(C.path[0]);
+        C.path[0] = g_strdup(cand);
+        if (render_root(&e, FALSE, NULL)) {
+            snap_free(&sn);
+            res = config_save() ? ADV_OK : ADV_UNSAVED;
+            break;
+        }
+        snap_restore(&sn);
+        snap_free(&sn);
+        g_hash_table_add(bad_images, g_strdup(cand));
+        g_clear_error(&last);
+        last = e;
+    }
+    g_ptr_array_unref(l);
+
+    if (res == ADV_FAILED) {
+        if (last) g_propagate_error(err, last);
+        else g_set_error(err, G_FILE_ERROR, G_FILE_ERROR_NOENT,
+                         "no other valid image in %s", C.folder);
+    } else {
+        g_clear_error(&last);
+    }
+    return res;
 }
 
 static gboolean daemon_tick(gpointer data)
@@ -664,23 +800,24 @@ static gboolean daemon_tick(gpointer data)
     (void)data;
     config_load();
     if (C.interval <= 0) { g_main_loop_quit(daemon_loop); return G_SOURCE_REMOVE; }
-    if (advance_wallpaper()) {
-        GError *e = NULL;
-        if (!render_root(&e))
-            fprintf(stderr, APP_NAME ": %s\n", e ? e->message : "render failed");
-        g_clear_error(&e);
-    }
+    GError *e = NULL;
+    if (advance_and_apply(&e) == ADV_FAILED)
+        fprintf(stderr, APP_NAME ": %s\n", e ? e->message : "slideshow step failed");
+    g_clear_error(&e);
     return G_SOURCE_CONTINUE;
 }
 
 static int cli_restore(void)
 {
-    if (!init_gdk()) return 1;
+    if (!check_display()) return 1;
     int rc = 0;
     kill_daemon();
     GError *e = NULL;
-    if (!render_root(&e)) {
+    gboolean degraded = FALSE;
+    if (!render_root(&e, FALSE, &degraded)) {
         fprintf(stderr, APP_NAME ": %s\n", e ? e->message : "could not restore wallpaper");
+        rc = 1;
+    } else if (degraded) {
         rc = 1;
     }
     g_clear_error(&e);
@@ -695,27 +832,39 @@ static int cli_restore(void)
 
 static int cli_next(void)
 {
-    if (!init_gdk()) return 1;
-    if (!advance_wallpaper()) {
-        fprintf(stderr, APP_NAME ": no other valid image found in %s\n", C.folder);
-        return 1;
-    }
+    if (!check_display()) return 1;
     GError *e = NULL;
-    if (!render_root(&e)) {
-        fprintf(stderr, APP_NAME ": %s\n", e ? e->message : "render failed");
+    AdvResult r = advance_and_apply(&e);
+    if (r == ADV_FAILED) {
+        fprintf(stderr, APP_NAME ": %s\n", e ? e->message : "failed");
         g_clear_error(&e);
         return 1;
     }
-    return 0;
+    return r == ADV_OK ? 0 : 1;
 }
 
-static int cli_apply(const char *arg)
+static int cli_apply(int argc, char **argv)    /* argv[0] == "--apply" */
 {
-    if (!arg) { usage(stderr); return 2; }
-    if (!init_gdk()) return 1;
+    const char *file = NULL, *mon = NULL, *modestr = NULL;
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--monitor") && i + 1 < argc) mon = argv[++i];
+        else if (!strcmp(argv[i], "--mode") && i + 1 < argc) modestr = argv[++i];
+        else if (argv[i][0] != '-' && !file) file = argv[i];
+        else { usage(stderr); return 2; }
+    }
+    if (!file) { usage(stderr); return 2; }
+
+    Mode md = C.mode[0];
+    if (modestr) {
+        gboolean found = FALSE;
+        for (int j = 0; j < M_COUNT; j++)
+            if (!strcmp(modestr, mode_key[j])) { md = (Mode)j; found = TRUE; }
+        if (!found) { fprintf(stderr, APP_NAME ": unknown mode '%s'\n", modestr); return 2; }
+    }
+    if (!check_display()) return 1;
 
     gchar *cwd = g_get_current_dir();
-    gchar *abs = g_canonicalize_filename(arg, cwd);
+    gchar *abs = g_canonicalize_filename(file, cwd);
     g_free(cwd);
 
     GError *e = NULL;
@@ -728,56 +877,84 @@ static int cli_apply(const char *arg)
 
     Snap sn;
     snap_take(&sn);
-    g_free(C.path[0]);
-    C.path[0] = abs;                         /* ownership moves to the config */
-    for (int i = 1; i <= MAX_MON; i++) g_clear_pointer(&C.path[i], g_free);
+    if (mon) {
+        Display *dpy = XOpenDisplay(NULL);
+        NemaMon mons[MAX_ENUM_MON];
+        int n = enum_monitors(dpy, mons, MAX_ENUM_MON);
+        XCloseDisplay(dpy);
 
-    if (!render_root(&e)) {                  /* e.g. corrupt file: nothing is saved */
+        int idx = -1;
+        char *end = NULL;
+        long num = strtol(mon, &end, 10);
+        if (*mon && !*end && num >= 1 && num <= n) idx = (int)num - 1;
+        else for (int k = 0; k < n; k++) if (!strcmp(mons[k].name, mon)) idx = k;
+        if (idx < 0) {
+            fprintf(stderr, APP_NAME ": monitor '%s' not found (see --list-monitors)\n", mon);
+            snap_free(&sn); g_free(abs);
+            return 1;
+        }
+        int slot = slot_for_mon(&mons[idx], mons, n);
+        if (!slot) {
+            fprintf(stderr, APP_NAME ": no free per-monitor slot\n");
+            snap_restore(&sn); snap_free(&sn); g_free(abs);
+            return 1;
+        }
+        if (!C.path[0]) { C.path[0] = g_strdup(abs); C.mode[0] = md; }
+        g_free(C.path[slot]);
+        C.path[slot] = g_strdup(abs);
+        C.mode[slot] = md;
+    } else {
+        g_free(C.path[0]);
+        C.path[0] = g_strdup(abs);
+        C.mode[0] = md;
+        for (int i = 1; i <= MAX_MON; i++) g_clear_pointer(&C.path[i], g_free);
+    }
+
+    if (!render_root(&e, TRUE, NULL)) {     /* e.g. corrupt file: nothing is saved */
         fprintf(stderr, APP_NAME ": %s\n", e ? e->message : "could not apply image");
         g_clear_error(&e);
         snap_restore(&sn);
         snap_free(&sn);
+        g_free(abs);
         return 1;
     }
     snap_free(&sn);
-    list_push_front(C.recent, C.path[0]);
+    list_push_front(C.recent, abs);
     recent_trim();
+    g_free(abs);
     return config_save() ? 0 : 1;
 }
 
 static int cli_list_monitors(void)
 {
-    if (!init_gdk()) return 1;
     Display *dpy = XOpenDisplay(NULL);
-    if (dpy) {
-        printf("X root window: %dx%d\n", DisplayWidth(dpy, DefaultScreen(dpy)),
-               DisplayHeight(dpy, DefaultScreen(dpy)));
-        XCloseDisplay(dpy);
-    }
-    GdkDisplay *d = gdk_display_get_default();
-    int n = gdk_display_get_n_monitors(d);
+    if (!dpy) { fprintf(stderr, APP_NAME ": cannot open display\n"); return 1; }
+    NemaMon mons[MAX_ENUM_MON];
+    int n = enum_monitors(dpy, mons, MAX_ENUM_MON);
+    printf("X root window: %dx%d\n", DisplayWidth(dpy, DefaultScreen(dpy)),
+           DisplayHeight(dpy, DefaultScreen(dpy)));
+    XCloseDisplay(dpy);
     for (int i = 0; i < n; i++) {
-        GdkMonitor *m = gdk_display_get_monitor(d, i);
-        GdkRectangle r;
-        gdk_monitor_get_geometry(m, &r);
-        gchar *name = monitor_name(i);
-        int slot = slot_find(name);
-        printf("[%d] %-12s %dx%d+%d+%d  scale=%d%s  wallpaper=%s\n", i + 1, name,
-               r.width, r.height, r.x, r.y, gdk_monitor_get_scale_factor(m),
-               gdk_monitor_is_primary(m) ? "  primary" : "",
-               slot ? C.path[slot] : (C.path[0] ? C.path[0] : "(none)"));
-        g_free(name);
+        int slot = slot_find_mon(&mons[i], mons, n);
+        const char *wp = slot ? C.path[slot] : C.path[0];
+        printf("[%d] %-12s %dx%d+%d+%d%s  edid=%016llx  wallpaper=%s%s\n", i + 1, mons[i].name,
+               mons[i].w, mons[i].h, mons[i].x, mons[i].y, mons[i].primary ? " primary" : "",
+               mons[i].edid, wp ? wp : "(none)", slot ? " (own)" : "");
     }
     return 0;
 }
 
+#ifndef NEMA_CORE_ONLY
 /* ------------------------------------------------------------------ */
 /* GUI                                                                */
 /* ------------------------------------------------------------------ */
 static struct {
     GtkApplication *app;
     GtkWidget *win, *iconview, *preview, *view_combo, *mode_combo, *screen_combo;
-    GtkWidget *status, *fav_btn, *auto_check, *auto_spin, *dark_check;
+    GtkWidget *status, *fav_btn, *auto_check, *auto_spin, *dark_check, *screen_label;
+    NemaMon mons[MAX_ENUM_MON];
+    int nmon;
+    guint rerender_id;
     GtkListStore *store;
     GPtrArray *pending;
     guint pending_idx, loader_id, timer_id;
@@ -786,6 +963,15 @@ static struct {
     gchar *prev_path, *want_select;
     gboolean updating;
 } A;
+
+static void gui_load_monitors(void)
+{
+    Display *dpy = XOpenDisplay(NULL);
+    A.nmon = 0;
+    if (!dpy) return;
+    A.nmon = enum_monitors(dpy, A.mons, MAX_ENUM_MON);
+    XCloseDisplay(dpy);
+}
 
 static void set_status(const char *msg) { gtk_label_set_text(GTK_LABEL(A.status), msg); }
 
@@ -824,7 +1010,9 @@ static gboolean on_preview_draw(GtkWidget *w, cairo_t *cr, gpointer data)
 
     GdkRectangle g = { 0, 0, 1920, 1080 };
     int mi = sc > 0 ? sc - 1 : 0;
-    if (mi < n_monitors()) monitor_geom(mi, &g);
+    if (sc == 0)                         /* "all screens": preview the primary one */
+        for (int k = 0; k < A.nmon; k++) if (A.mons[k].primary) { mi = k; break; }
+    if (mi < A.nmon) { g.width = A.mons[mi].w; g.height = A.mons[mi].h; }
 
     double u = MIN((aw - 16.0) / g.width, (ah - 16.0) / g.height);
     if (u <= 0) return FALSE;
@@ -943,9 +1131,8 @@ static void do_apply(void)
         C.mode[0] = md;
         for (int i = 1; i <= MAX_MON; i++) g_clear_pointer(&C.path[i], g_free);
     } else {
-        gchar *mn = monitor_name(sc - 1);
-        int slot = slot_for(mn);
-        g_free(mn);
+        gui_load_monitors();        /* the layout may have changed since the window opened */
+        int slot = (sc - 1 < A.nmon) ? slot_for_mon(&A.mons[sc - 1], A.mons, A.nmon) : 0;
         if (!slot) { snap_restore(&sn); snap_free(&sn); set_status(T(S_FAILED)); return; }
         if (!C.path[0]) { C.path[0] = g_strdup(A.prev_path); C.mode[0] = md; }
         g_free(C.path[slot]);
@@ -953,7 +1140,7 @@ static void do_apply(void)
         C.mode[slot] = md;
     }
 
-    if (render_root(&e)) {
+    if (render_root(&e, TRUE, NULL)) {
         list_push_front(C.recent, A.prev_path);
         recent_trim();
         set_status(config_save() ? T(S_APPLIED) : T(S_SAVE_FAILED));
@@ -1087,12 +1274,9 @@ static void choose_image(void)
 static gboolean gui_tick(gpointer data)
 {
     (void)data;
-    if (advance_wallpaper()) {
-        GError *e = NULL;
-        render_root(&e);
-        g_clear_error(&e);
-        set_preview(C.path[0]);
-    }
+    GError *e = NULL;
+    if (advance_and_apply(&e) != ADV_FAILED) set_preview(C.path[0]);
+    g_clear_error(&e);
     return G_SOURCE_CONTINUE;
 }
 
@@ -1158,9 +1342,9 @@ static void on_mode_changed(GtkWidget *w, gpointer data)
 static void on_screen_changed(GtkWidget *w, gpointer data)
 {
     (void)w; (void)data;
+    if (A.updating) return;
     int sc = MAX(0, gtk_combo_box_get_active(GTK_COMBO_BOX(A.screen_combo)));
-    int slot = 0;
-    if (sc > 0) { gchar *mn = monitor_name(sc - 1); slot = slot_find(mn); g_free(mn); }
+    int slot = (sc > 0 && sc - 1 < A.nmon) ? slot_find_mon(&A.mons[sc - 1], A.mons, A.nmon) : 0;
     Mode md = slot ? C.mode[slot] : C.mode[0];
     A.updating = TRUE;
     gtk_combo_box_set_active(GTK_COMBO_BOX(A.mode_combo), md);
@@ -1232,14 +1416,58 @@ static void apply_css(void)
     g_object_unref(p);
 }
 
+static void fill_screen_combo(void)
+{
+    int keep = MAX(0, gtk_combo_box_get_active(GTK_COMBO_BOX(A.screen_combo)));
+    A.updating = TRUE;
+    gtk_combo_box_text_remove_all(GTK_COMBO_BOX_TEXT(A.screen_combo));
+    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(A.screen_combo), T(S_ALL));
+    for (int i = 0; i < A.nmon; i++) {
+        gchar *base = g_strdup_printf(T(S_SCREEN_N), i + 1);
+        gchar *lbl = g_strdup_printf("%s — %s (%d×%d)", base, A.mons[i].name, A.mons[i].w, A.mons[i].h);
+        gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(A.screen_combo), lbl);
+        g_free(lbl); g_free(base);
+    }
+    gtk_combo_box_set_active(GTK_COMBO_BOX(A.screen_combo), keep <= A.nmon ? keep : 0);
+    A.updating = FALSE;
+}
+
+static void update_screen_row(void)
+{
+    gtk_widget_set_visible(A.screen_combo, A.nmon > 1);
+    gtk_widget_set_visible(A.screen_label, A.nmon > 1);
+}
+
+static gboolean rerender_cb(gpointer data)
+{
+    (void)data;
+    A.rerender_id = 0;
+    GError *e = NULL;
+    if (!render_root(&e, FALSE, NULL)) set_status(T(S_FAILED));
+    g_clear_error(&e);
+    return G_SOURCE_REMOVE;
+}
+
+/* A monitor was plugged in / removed / re-arranged while the window is open. */
+static void on_monitors_changed(GdkScreen *scr, gpointer data)
+{
+    (void)scr; (void)data;
+    gui_load_monitors();
+    fill_screen_combo();
+    update_screen_row();
+    gtk_widget_queue_draw(A.preview);
+    if (!A.rerender_id) A.rerender_id = g_timeout_add(700, rerender_cb, NULL);
+}
+
 static void build_ui(GtkApplication *app)
 {
-    int nmon = n_monitors();
+    gui_load_monitors();
 
     A.win = gtk_application_window_new(app);
     gtk_window_set_title(GTK_WINDOW(A.win), T(S_TITLE));
     gtk_window_set_default_size(GTK_WINDOW(A.win), 1120, 680);
     gtk_window_set_icon_name(GTK_WINDOW(A.win), "preferences-desktop-wallpaper");
+    g_signal_connect(gdk_screen_get_default(), "monitors-changed", G_CALLBACK(on_monitors_changed), NULL);
     g_signal_connect(A.win, "key-press-event", G_CALLBACK(on_key), NULL);
 
     GtkWidget *root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
@@ -1318,17 +1546,7 @@ static void build_ui(GtkApplication *app)
     g_signal_connect(A.mode_combo, "changed", G_CALLBACK(on_mode_changed), NULL);
 
     A.screen_combo = gtk_combo_box_text_new();
-    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(A.screen_combo), T(S_ALL));
-    for (int i = 1; i <= MIN(nmon, MAX_MON); i++) {
-        GdkRectangle g;
-        monitor_geom(i - 1, &g);
-        gchar *mn = monitor_name(i - 1);
-        gchar *base = g_strdup_printf(T(S_SCREEN_N), i);
-        gchar *s = g_strdup_printf("%s — %s (%d×%d)", base, mn, g.width, g.height);
-        gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(A.screen_combo), s);
-        g_free(s); g_free(base); g_free(mn);
-    }
-    gtk_combo_box_set_active(GTK_COMBO_BOX(A.screen_combo), 0);
+    fill_screen_combo();
     g_signal_connect(A.screen_combo, "changed", G_CALLBACK(on_screen_changed), NULL);
 
     GtkWidget *l1 = gtk_label_new(T(S_MODE)), *l2 = gtk_label_new(T(S_SCREEN));
@@ -1337,11 +1555,10 @@ static void build_ui(GtkApplication *app)
     gtk_grid_attach(GTK_GRID(grid), l1, 0, 0, 1, 1);
     gtk_grid_attach(GTK_GRID(grid), A.mode_combo, 1, 0, 1, 1);
     gtk_widget_set_hexpand(A.mode_combo, TRUE);
-    if (nmon > 1) {
-        gtk_grid_attach(GTK_GRID(grid), l2, 0, 1, 1, 1);
-        gtk_grid_attach(GTK_GRID(grid), A.screen_combo, 1, 1, 1, 1);
-        gtk_widget_set_hexpand(A.screen_combo, TRUE);
-    }
+    A.screen_label = l2;
+    gtk_grid_attach(GTK_GRID(grid), l2, 0, 1, 1, 1);
+    gtk_grid_attach(GTK_GRID(grid), A.screen_combo, 1, 1, 1, 1);
+    gtk_widget_set_hexpand(A.screen_combo, TRUE);
 
     GtkWidget *arow = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
     A.auto_check = gtk_check_button_new_with_label(T(S_AUTO));
@@ -1382,7 +1599,7 @@ static void build_ui(GtkApplication *app)
     gtk_box_pack_start(GTK_BOX(root), hint, FALSE, FALSE, 0);
 
     gtk_widget_show_all(A.win);
-    if (nmon <= 1) gtk_widget_hide(A.screen_combo);
+    update_screen_row();
 }
 
 static void on_activate(GtkApplication *app, gpointer data)
@@ -1409,6 +1626,8 @@ static void on_shutdown(GApplication *app, gpointer data)
     if (C.interval > 0) spawn_daemon();
 }
 
+#endif /* !NEMA_CORE_ONLY */
+
 /* ------------------------------------------------------------------ */
 int main(int argc, char **argv)
 {
@@ -1419,13 +1638,17 @@ int main(int argc, char **argv)
         const char *a = argv[1];
         if (!strcmp(a, "--restore"))       return cli_restore();
         if (!strcmp(a, "--next"))          return cli_next();
-        if (!strcmp(a, "--apply"))         return cli_apply(argc > 2 ? argv[2] : NULL);
+        if (!strcmp(a, "--apply"))         return cli_apply(argc - 1, argv + 1);
         if (!strcmp(a, "--list-monitors")) return cli_list_monitors();
         if (!strcmp(a, "--help") || !strcmp(a, "-h")) { usage(stdout); return 0; }
         usage(stderr);                     /* unknown option: fail, don't open the GUI */
         return 2;
     }
 
+#ifdef NEMA_CORE_ONLY
+    usage(stderr);
+    return 2;
+#else
     GtkApplication *app = gtk_application_new(APP_ID, (GApplicationFlags)0);
     A.app = app;
     g_signal_connect(app, "activate", G_CALLBACK(on_activate), NULL);
@@ -1433,4 +1656,5 @@ int main(int argc, char **argv)
     int rc = g_application_run(G_APPLICATION(app), argc, argv);
     g_object_unref(app);
     return rc;
+#endif
 }
