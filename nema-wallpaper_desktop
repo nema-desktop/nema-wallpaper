@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Nema Wallpaper
+Name[ar]=خلفيات نيما
+Comment=Choose and apply desktop wallpapers
+Comment[ar]=اختيار وتطبيق خلفيات سطح المكتب
+Exec=nema-wallpaper
+Icon=preferences-desktop-wallpaper
+Terminal=false
+Categories=Settings;DesktopSettings;GTK;
+Keywords=wallpaper;background;خلفية;
