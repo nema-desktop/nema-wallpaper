@@ -21,6 +21,11 @@
 #include <glib-object.h>
 #include <gio/gio.h>
 #include <cairo/cairo.h>
+#if defined(__has_include)
+#  if __has_include(<gdk/gdk.h>)
+#    include <gdk/gdk.h>      /* gdk_cairo_set_source_pixbuf; absent => test double */
+#  endif
+#endif
 #else
 #include <gtk/gtk.h>
 #endif

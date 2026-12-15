@@ -42,7 +42,7 @@ export AUTOSTART_ENTRY
 all: nema-wallpaper
 
 nema-wallpaper: nema-wallpaper.c monmatch.h
-	$(CC) $(CFLAGS) $< -o $@ `pkg-config --cflags --libs $(PKGS)` -lm
+	$(CC) $(CPPFLAGS) $(CFLAGS) $< -o $@ $(LDFLAGS) `pkg-config --cflags --libs $(PKGS)` -lm
 
 install: nema-wallpaper
 	install -Dm755 nema-wallpaper $(DESTDIR)$(PREFIX)/bin/nema-wallpaper

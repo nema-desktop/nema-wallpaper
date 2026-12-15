@@ -61,26 +61,43 @@ def pkg(*mods):
     return subprocess.check_output(["pkg-config", "--cflags", "--libs", *mods], text=True).split()
 
 
+REAL_PIXBUF = False
+
+
+def exists(mod):
+    return subprocess.run(["pkg-config", "--exists", mod], capture_output=True).returncode == 0
+
+
 def build():
+    global REAL_PIXBUF
     inc = [f"-I{ROOT}"]
     libs = []
-    have_xrandr = subprocess.run(["pkg-config", "--exists", "xrandr"]).returncode == 0
-    if have_xrandr:
+    if exists("xrandr"):
         libs += pkg("xrandr")
+        print("build: real libXrandr headers")
     else:
         so = glob.glob("/usr/lib/*/libXrandr.so.2") + glob.glob("/usr/lib64/libXrandr.so.2")
         if not so:
             sys.exit("SKIP: libXrandr not found")
         libs += [so[0]]
-    inc.append(f"-I{ROOT}/tests/shim")          # Xrandr.h fallback + gdk-pixbuf test double
+        inc.append(f"-I{ROOT}/tests/shim/xrandr")
+        print("build: Xrandr.h test double (libxrandr-dev not installed)")
     base = pkg("glib-2.0", "gobject-2.0", "gio-2.0", "cairo", "cairo-xlib", "x11")
+    if exists("gdk-3.0") and exists("gdk-pixbuf-2.0"):
+        base += pkg("gdk-3.0", "gdk-pixbuf-2.0")
+        REAL_PIXBUF = True
+        print("build: real gdk-pixbuf (PNG, JPEG and BMP are tested)")
+    else:
+        inc.append(f"-I{ROOT}/tests/shim/pixbuf")
+        print("build: gdk-pixbuf test double (PNG only)")
     cmd = ["gcc", "-O1", "-Wall", "-DNEMA_CORE_ONLY", *inc, f"{ROOT}/nema-wallpaper.c",
            "-o", BIN, *base, *libs, "-lm"]
     r = subprocess.run(cmd, capture_output=True, text=True)
     if r.returncode:
         print(r.stderr)
         sys.exit("build of nema-wallpaper (core) failed")
-    cmd = ["gcc", "-O1", "-Wall", *inc, f"{ROOT}/tests/monctl.c", "-o", MONCTL, "-lX11", *libs]
+    cmd = ["gcc", "-O1", "-Wall", *[i for i in inc if "pixbuf" not in i],
+           f"{ROOT}/tests/monctl.c", "-o", MONCTL, "-lX11", *libs]
     r = subprocess.run(cmd, capture_output=True, text=True)
     if r.returncode:
         print(r.stderr)
@@ -334,10 +351,21 @@ def main():
     check(p3.returncode == 0, "with auto-change off, --restore exits immediately")
 
 
+def formats():
+    print("\n[12] other image formats through the real gdk-pixbuf")
+    for ext, fmt in (("jpg", "JPEG"), ("bmp", "BMP")):
+        p = os.path.join(tmp, f"fmt.{ext}")
+        Image.new("RGB", (64, 64), BLUE).save(p, fmt)
+        rc, _, err = nw("--apply", p)
+        check(rc == 0 and near(shot().getpixel(R_C), BLUE, 12), f".{ext} applied {err.strip()[:60]}")
+
+
 if __name__ == "__main__":
     try:
         build()
         main()
+        if REAL_PIXBUF:
+            formats()
     finally:
         try:
             if monctl:

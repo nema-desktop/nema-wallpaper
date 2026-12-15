@@ -12,6 +12,16 @@ Wallpaper manager for IceWM. GTK3 + X11 + RandR + cairo. No network access.
 
     sudo make uninstall          # removes everything above, including the ~/.icewm/startup line
 
+## Arch / Nema package
+
+    packaging/arch/release/PKGBUILD   builds the tagged GitHub release (tag v1.0, then run `updpkgsums`)
+    packaging/arch/git/PKGBUILD       builds the latest commit from GitHub:  cd packaging/arch/git && makepkg -si
+
+Before publishing replace `YOUR_GITHUB_USER` (url), the maintainer line and the licence in both files.
+The repository root must contain the files of this folder (Makefile, nema-wallpaper.c, ...).
+`makepkg` runs `make test` (needs xorg-server-xvfb, imagemagick, python-pillow); use `--nocheck` to skip it.
+`.github/workflows/ci.yml` builds and tests every push inside an Arch container.
+
 ## Command line
 
     nema-wallpaper                         open the window

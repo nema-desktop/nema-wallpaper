@@ -1,0 +1,35 @@
+# Maintainer: Nema <maintainer@example.com>            # TODO: your name / e-mail
+#
+# Release package: builds the tagged GitHub release v$pkgver.
+# Tag the repository first:   git tag v1.0 && git push origin v1.0
+# Then fill in the checksum:  updpkgsums        (replaces the 'SKIP' below)
+
+_repo=nema-wallpaper
+pkgname=nema-wallpaper
+pkgver=1.0
+pkgrel=1
+pkgdesc='Standalone wallpaper manager for IceWM (Nema): multi-monitor, no daemon, no network'
+arch=('x86_64' 'aarch64')
+url='https://github.com/YOUR_GITHUB_USER/nema-wallpaper'   # TODO: your repository
+license=('GPL-3.0-or-later')                               # TODO: set your real licence
+depends=('gtk3' 'cairo' 'libx11' 'libxrandr' 'webp-pixbuf-loader')
+makedepends=('pkgconf')
+checkdepends=('xorg-server-xvfb' 'imagemagick' 'python-pillow')
+optdepends=('adwaita-icon-theme: window and menu icon')
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+sha256sums=('SKIP')
+
+build() {
+  cd "$_repo-$pkgver"
+  make
+}
+
+check() {
+  cd "$_repo-$pkgver"
+  make test
+}
+
+package() {
+  cd "$_repo-$pkgver"
+  make DESTDIR="$pkgdir" PREFIX=/usr SYSCONFDIR=/etc install
+}
