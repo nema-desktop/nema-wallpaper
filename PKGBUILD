@@ -5,11 +5,11 @@
 
 _repo=nema-wallpaper
 pkgname=nema-wallpaper-git
-pkgver=1.0.r0.g0000000
+pkgver=1.0.r4.gbc74439
 pkgrel=1
 pkgdesc='Standalone wallpaper manager for IceWM (Nema): multi-monitor, no daemon, no network (git version)'
 arch=('x86_64' 'aarch64')
-url='https://github.com/YOUR_GITHUB_USER/nema-wallpaper'   # TODO: your repository
+url='https://github.com/nema-desktop/nema-wallpaper'   # TODO: your repository
 license=('GPL-3.0-or-later')                               # TODO: set your real licence
 depends=('gtk3' 'cairo' 'libx11' 'libxrandr' 'webp-pixbuf-loader')
 makedepends=('pkgconf' 'git')
