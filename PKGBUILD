@@ -1,7 +1,10 @@
-# Maintainer: Nema <maintainer@example.com>            # TODO: your name / e-mail
-#
-# Development package: builds the latest commit straight from GitHub.
-#   cd packaging/arch/git && makepkg -si
+# Helwan Linux Distro Product
+# Maintainer        : Saeed Badreldin (sma Coding Channel)
+# Project Name      : Nema Desktop
+# Project Repsitory : https://github.com/nema-desktop
+# Distro Repsitory  : https://github.com/helwan-linux
+# Website           : https://helwan-linux.github.io/helwanlinux/
+# E-mail            : helwanlinux@gmail.com
 
 _repo=nema-wallpaper
 pkgname=nema-wallpaper-git
