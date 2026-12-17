@@ -1,0 +1,35 @@
+diff -ruN a/Makefile b/Makefile
+--- a/Makefile	2026-12-17 05:38:27.662787512 +0000
++++ b/Makefile	2026-12-17 05:38:27.663948200 +0000
+@@ -46,6 +46,8 @@
+ 
+ install: nema-wallpaper
+ 	install -Dm755 nema-wallpaper $(DESTDIR)$(PREFIX)/bin/nema-wallpaper
++	# "Change Desktop Wallpaper" in the right-click menu of the desktop drawn by Nemo (nemo-desktop)
++	install -Dm644 nema-wallpaper.nemo_action $(DESTDIR)$(PREFIX)/share/nemo/actions/nema-wallpaper.nemo_action
+ 	install -d $(DESTDIR)$(PREFIX)/share/applications $(DESTDIR)$(SYSCONFDIR)/xdg/autostart
+ 	@printf '%s\n' "$$APP_ENTRY" > $(DESTDIR)$(PREFIX)/share/applications/nema-wallpaper.desktop
+ 	@printf '%s\n' "$$AUTOSTART_ENTRY" > $(DESTDIR)$(SYSCONFDIR)/xdg/autostart/nema-wallpaper-restore.desktop
+@@ -76,6 +78,7 @@
+ 	rm -f $(DESTDIR)$(PREFIX)/share/applications/nema-wallpaper.desktop
+ 	rm -f $(DESTDIR)$(SYSCONFDIR)/xdg/autostart/nema-wallpaper-restore.desktop
+ 	@echo "Settings are kept in ~/.config/nema-wallpaper (delete the folder to remove them)."
++	rm -f $(DESTDIR)$(PREFIX)/share/nemo/actions/nema-wallpaper.nemo_action
+ 
+ test-unit:
+ 	@d=$$(mktemp -d) && $(CC) -Wall -Wextra -I. tests/test_monmatch.c -o $$d/t && $$d/t; r=$$?; rm -rf $$d; exit $$r
+diff -ruN a/nema-wallpaper.nemo_action b/nema-wallpaper.nemo_action
+--- a/nema-wallpaper.nemo_action	1970-01-01 00:00:00.000000000 +0000
++++ b/nema-wallpaper.nemo_action	2026-12-17 05:38:27.664005363 +0000
+@@ -0,0 +1,11 @@
++[Nemo Action]
++Name=Change Desktop _Wallpaper
++Name[ar]=تغيير _خلفية سطح المكتب
++Comment=Choose and apply a desktop wallpaper
++Comment[ar]=اختيار وتطبيق خلفية لسطح المكتب
++Exec=nema-wallpaper
++Icon-Name=preferences-desktop-wallpaper
++Selection=None
++Extensions=any;
++Dependencies=nema-wallpaper;
++Conditions=desktop;
