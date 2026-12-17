@@ -46,6 +46,8 @@ nema-wallpaper: nema-wallpaper.c monmatch.h
 
 install: nema-wallpaper
 	install -Dm755 nema-wallpaper $(DESTDIR)$(PREFIX)/bin/nema-wallpaper
+	# "Change Desktop Wallpaper" in the right-click menu of the desktop drawn by Nemo (nemo-desktop)
+	install -Dm644 nema-wallpaper.nemo_action $(DESTDIR)$(PREFIX)/share/nemo/actions/nema-wallpaper.nemo_action
 	install -d $(DESTDIR)$(PREFIX)/share/applications $(DESTDIR)$(SYSCONFDIR)/xdg/autostart
 	@printf '%s\n' "$$APP_ENTRY" > $(DESTDIR)$(PREFIX)/share/applications/nema-wallpaper.desktop
 	@printf '%s\n' "$$AUTOSTART_ENTRY" > $(DESTDIR)$(SYSCONFDIR)/xdg/autostart/nema-wallpaper-restore.desktop
@@ -76,6 +78,7 @@ uninstall: uninstall-user-startup
 	rm -f $(DESTDIR)$(PREFIX)/share/applications/nema-wallpaper.desktop
 	rm -f $(DESTDIR)$(SYSCONFDIR)/xdg/autostart/nema-wallpaper-restore.desktop
 	@echo "Settings are kept in ~/.config/nema-wallpaper (delete the folder to remove them)."
+	rm -f $(DESTDIR)$(PREFIX)/share/nemo/actions/nema-wallpaper.nemo_action
 
 test-unit:
 	@d=$$(mktemp -d) && $(CC) -Wall -Wextra -I. tests/test_monmatch.c -o $$d/t && $$d/t; r=$$?; rm -rf $$d; exit $$r
