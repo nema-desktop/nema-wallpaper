@@ -20,10 +20,11 @@ deletes that copy again if you did not edit it. Without `make`:
 
 ## Arch / Nema package
 
+    PKGBUILD                          LOCAL build of this folder: `makepkg -si` (no GitHub needed)
     packaging/arch/release/PKGBUILD   builds the tagged GitHub release (tag v1.0, then run `updpkgsums`)
     packaging/arch/git/PKGBUILD       builds the latest commit:  cd packaging/arch/git && makepkg -si
 
-Replace `YOUR_GITHUB_USER`, the maintainer line and the licence in both files first. The repository root
+Set the maintainer line and the licence in the PKGBUILDs first (the repository is https://github.com/nema-desktop/nema-wallpaper). The repository root
 must contain the files of this folder. `makepkg` runs `make test`; use `--nocheck` to skip it.
 `.github/workflows/ci.yml` builds and tests every push inside an Arch container.
 
@@ -102,3 +103,10 @@ folders, shuffle, previous, colours, span, every backend (GSettings backends aga
 keyfile store, the others against fake commands), detection, and the IceWM script.
 Needs: Xvfb, ImageMagick `import`, python3-pil, glib-compile-schemas. Missing gdk-pixbuf / libxrandr
 headers are replaced by the doubles in `tests/shim` (PNG only).
+
+## Fitting it to your session
+
+    sh packaging/nema-info.sh > nema-info.txt     # run inside the graphical session; read it, then share it
+
+It prints the session variables, which desktop shell/panel processes run, how the session starts, whether
+IceWM has its own background set, the monitors, and what `nema-wallpaper --detect` decides.
