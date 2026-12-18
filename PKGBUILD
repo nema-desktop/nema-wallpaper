@@ -1,23 +1,26 @@
-# Helwan Linux Distro Product
-# Maintainer        : Saeed Badreldin (sma Coding Channel)
-# Project Name      : Nema Desktop
-# Project Repsitory : https://github.com/nema-desktop
-# Distro Repsitory  : https://github.com/helwan-linux
-# Website           : https://helwan-linux.github.io/helwanlinux/
-# E-mail            : helwanlinux@gmail.com
+# Maintainer: Nema <maintainer@example.com>            # TODO: your name / e-mail
+#
+# Development package: builds the latest commit straight from GitHub.
+#   cd packaging/arch/git && makepkg -si
 
 _repo=nema-wallpaper
 pkgname=nema-wallpaper-git
-pkgver=1.0.r4.gbc74439
+pkgver=1.0.r0.g0000000
 pkgrel=1
 pkgdesc='Standalone wallpaper manager for IceWM (Nema): multi-monitor, no daemon, no network (git version)'
 arch=('x86_64' 'aarch64')
-url='https://github.com/nema-desktop/nema-wallpaper'   # TODO: your repository
+url='https://github.com/YOUR_GITHUB_USER/nema-wallpaper'   # TODO: your repository
 license=('GPL-3.0-or-later')                               # TODO: set your real licence
-depends=('gtk3' 'cairo' 'libx11' 'libxrandr' 'webp-pixbuf-loader')
+depends=('gtk3' 'glib2' 'cairo' 'libx11' 'libxrandr' 'webp-pixbuf-loader')
 makedepends=('pkgconf' 'git')
-checkdepends=('xorg-server-xvfb' 'imagemagick' 'python-pillow')
-optdepends=('adwaita-icon-theme: window and menu icon')
+checkdepends=('xorg-server-xvfb' 'imagemagick' 'python-pillow' 'gsettings-desktop-schemas')
+optdepends=('adwaita-icon-theme: window and menu icon'
+            'gsettings-desktop-schemas: GNOME, Budgie, Pantheon, Unity (GSettings backend)'
+            'xfconf: Xfce backend (xfconf-query)'
+            'plasma-workspace: KDE Plasma backend (plasma-apply-wallpaperimage)'
+            'pcmanfm: LXDE backend'
+            'pcmanfm-qt: LXQt backend'
+            'sway: sway backend (swaymsg)')
 provides=('nema-wallpaper')
 conflicts=('nema-wallpaper')
 source=("$_repo::git+$url.git")
