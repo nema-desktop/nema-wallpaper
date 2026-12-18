@@ -1,6 +1,6 @@
 diff -ruN a/Makefile b/Makefile
---- a/Makefile	2026-12-17 05:38:27.662787512 +0000
-+++ b/Makefile	2026-12-17 05:38:27.663948200 +0000
+--- a/Makefile	2026-12-18 00:09:07.920161802 +0000
++++ b/Makefile	2026-12-18 00:09:07.933515419 +0000
 @@ -46,6 +46,8 @@
  
  install: nema-wallpaper
@@ -20,7 +20,7 @@ diff -ruN a/Makefile b/Makefile
  	@d=$$(mktemp -d) && $(CC) -Wall -Wextra -I. tests/test_monmatch.c -o $$d/t && $$d/t; r=$$?; rm -rf $$d; exit $$r
 diff -ruN a/nema-wallpaper.nemo_action b/nema-wallpaper.nemo_action
 --- a/nema-wallpaper.nemo_action	1970-01-01 00:00:00.000000000 +0000
-+++ b/nema-wallpaper.nemo_action	2026-12-17 05:38:27.664005363 +0000
++++ b/nema-wallpaper.nemo_action	2026-12-18 00:09:07.937096367 +0000
 @@ -0,0 +1,11 @@
 +[Nemo Action]
 +Name=Change Desktop _Wallpaper
