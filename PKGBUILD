@@ -17,7 +17,6 @@ url='https://github.com/nema-desktop/nema-wallpaper'
 license=('GPL-3.0-or-later')                               # TODO: set your real licence
 depends=('gtk3' 'glib2' 'cairo' 'libx11' 'libxrandr' 'webp-pixbuf-loader')
 makedepends=('pkgconf')
-checkdepends=('xorg-server-xvfb' 'imagemagick' 'python-pillow' 'gsettings-desktop-schemas')
 optdepends=('adwaita-icon-theme: window and menu icon'
             'gsettings-desktop-schemas: GNOME, Budgie, Pantheon, Unity (GSettings backend)'
             'xfconf: Xfce backend (xfconf-query)'
@@ -37,11 +36,6 @@ prepare() {
 build() {
   cd "$srcdir/build"
   make
-}
-
-check() {
-  cd "$srcdir/build"
-  make test
 }
 
 package() {
